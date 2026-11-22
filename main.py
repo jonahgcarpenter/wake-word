@@ -84,6 +84,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--model", required=True)
     p.add_argument("--classified-dir", default="data/classified")
     p.add_argument("--output", default="data/models/metrics.json")
+    p.add_argument(
+        "--holdout-only",
+        action="store_true",
+        help="score only the frozen-hash holdout subset",
+    )
+    p.add_argument(
+        "--split-record",
+        default="",
+        help="split_record.json from a train run (exact holdout IDs)",
+    )
+    p.add_argument("--config", default="configs/custom_model.yaml")
 
     p = sub.add_parser("export", help="onnx -> tflite/oww")
     p.add_argument("--model", required=True)
@@ -128,7 +139,26 @@ def main(argv: list[str] | None = None) -> int:
             force=args.force,
         )
     elif args.cmd == "evaluate":
-        run_evaluate(Path(args.model), Path(args.classified_dir), Path(args.output))
+        salt, modulo = "v1", 5
+        try:
+            if Path(args.config).exists():
+                import yaml
+
+                with open(args.config) as fh:
+                    _cfg = yaml.safe_load(fh) or {}
+                salt = str(_cfg.get("holdout_salt", salt))
+                modulo = int(_cfg.get("holdout_modulo", modulo))
+        except Exception:
+            pass
+        run_evaluate(
+            Path(args.model),
+            Path(args.classified_dir),
+            Path(args.output),
+            holdout_only=args.holdout_only,
+            split_record=Path(args.split_record) if args.split_record else None,
+            holdout_salt=salt,
+            holdout_modulo=modulo,
+        )
     elif args.cmd == "export":
         run_export(Path(args.model), Path(args.models_dir))
     return 0

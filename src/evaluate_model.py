@@ -31,7 +31,39 @@ def _max_score(predictions: list) -> float:
     return best
 
 
-def run_evaluate(model_path: Path, classified_dir: Path, output_json: Path) -> dict:
+def _holdout_ids(split_record: Path | None, salt: str, modulo: int) -> set[str] | None:
+    """Return basenames of holdout clips, from a run's split_record or None."""
+    import json
+
+    if split_record is None:
+        return None
+    data = json.loads(Path(split_record).read_text())
+    names: set[str] = set()
+    for key in ("holdout_true", "holdout_false"):
+        for p in data.get(key, []) or []:
+            names.add(Path(str(p)).name)
+    return names
+
+
+def _is_holdout_row(row: dict, salt: str, modulo: int) -> bool:
+    import hashlib
+
+    device = (row.get("device") or "").strip()
+    base = Path(row.get("classified_wav") or "").name
+    h = hashlib.sha256(f"{salt}|{device}|{base}".encode()).hexdigest()
+    return int(h, 16) % modulo == 0
+
+
+def run_evaluate(
+    model_path: Path,
+    classified_dir: Path,
+    output_json: Path,
+    *,
+    holdout_only: bool = False,
+    split_record: Path | None = None,
+    holdout_salt: str = "v1",
+    holdout_modulo: int = 5,
+) -> dict:
     """Score model_path against data/classified/, write metrics to output_json."""
     try:
         import openwakeword
@@ -83,6 +115,20 @@ def run_evaluate(model_path: Path, classified_dir: Path, output_json: Path) -> d
 
     with manifest.open() as fh:
         rows = [r for r in csv.DictReader(fh) if r.get("human_label")]
+    if holdout_only or split_record is not None:
+        names = _holdout_ids(split_record, holdout_salt, holdout_modulo)
+        if names is not None:
+            rows = [
+                r for r in rows if Path(r.get("classified_wav") or "").name in names
+            ]
+        else:
+            rows = [r for r in rows if _is_holdout_row(r, holdout_salt, holdout_modulo)]
+        print(
+            f"holdout filter: scoring {len(rows)} clips "
+            f"(salt={holdout_salt} modulo={holdout_modulo}"
+            f"{f' record={split_record}' if split_record else ''})",
+            flush=True,
+        )
     print(f"scoring {len(rows)} labeled clips...", flush=True)
     for n, row in enumerate(rows, 1):
         label = row["human_label"]

@@ -258,6 +258,89 @@ def _collect_wavs(d: Path) -> list[str]:
     return wavs
 
 
+def _holdout_bucket(salt: str, device: str, basename: str) -> int:
+    import hashlib
+
+    h = hashlib.sha256(f"{salt}|{device}|{basename}".encode()).hexdigest()
+    return int(h, 16)
+
+
+def _resolve_real_split(cfg: dict, repo: Path) -> dict:
+    """Partition data/classified/ into train/holdout in-memory.
+
+    Hash-stable rule: holdout if sha256(salt|device|basename) % modulo == 0.
+    No split files on disk; the caller persists the record into the run dir.
+    Returns dict with train_true/train_false/holdout_true/holdout_false lists
+    (absolute path strings), plus rule metadata and manifest sha.
+    """
+    import csv
+    import hashlib
+
+    salt = str(cfg.get("holdout_salt", "v1"))
+    modulo = int(cfg.get("holdout_modulo", 5))
+    classified_dir = _resolve(str(cfg.get("classified_dir", "data/classified")), repo)
+    manifest = classified_dir / "manifest.csv"
+    if not manifest.exists():
+        print(f"real clips: no manifest at {manifest}, training synthetic-only")
+        return {
+            "train_true": [],
+            "train_false": [],
+            "holdout_true": [],
+            "holdout_false": [],
+            "salt": salt,
+            "modulo": modulo,
+            "manifest": str(manifest),
+            "manifest_sha256": "",
+        }
+    manifest_sha256 = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    train_true: list[str] = []
+    train_false: list[str] = []
+    holdout_true: list[str] = []
+    holdout_false: list[str] = []
+    missing = 0
+    with manifest.open() as fh:
+        rows = [r for r in csv.DictReader(fh) if r.get("human_label")]
+    for row in rows:
+        label = (row.get("human_label") or "").strip().lower()
+        device = (row.get("device") or "").strip()
+        raw = row.get("classified_wav") or ""
+        # Resolve the clip the same way evaluate does.
+        cands = [Path(raw)]
+        if not cands[0].is_absolute():
+            cands.append(repo / raw)
+            cands.append(Path.cwd() / raw)
+            cands.append(classified_dir / Path(raw).name)
+            cands.append(classified_dir / raw)
+            for sub in ("true", "false"):
+                cands.append(classified_dir / sub / Path(raw).name)
+        clip = next((c for c in cands if c.is_file()), None)
+        if clip is None:
+            missing += 1
+            continue
+        bucket = _holdout_bucket(salt, device, Path(raw).name) % modulo
+        is_holdout = bucket == 0
+        if label == "true":
+            (holdout_true if is_holdout else train_true).append(str(clip))
+        elif label == "false":
+            (holdout_false if is_holdout else train_false).append(str(clip))
+    print(
+        f"real clips: {len(train_true)} train true, {len(train_false)} train false, "
+        f"{len(holdout_true)} holdout true, {len(holdout_false)} holdout false "
+        f"(rule sha256({salt}|device|basename) % {modulo} == 0, missing={missing})",
+        flush=True,
+    )
+    return {
+        "train_true": sorted(train_true),
+        "train_false": sorted(train_false),
+        "holdout_true": sorted(holdout_true),
+        "holdout_false": sorted(holdout_false),
+        "salt": salt,
+        "modulo": modulo,
+        "manifest": str(manifest),
+        "manifest_sha256": manifest_sha256,
+    }
+
+
 def _median_total_length(sample_wavs: list[str], n: int = 50) -> int:
     from scipy.io import wavfile
 
@@ -375,6 +458,41 @@ def run_train(
         f"clips: {len(pos_train)} train pos, {len(neg_train)} train neg, "
         f"{len(pos_test)} val pos, {len(neg_test)} val neg"
     )
+
+    # Mix in real classified clips (train portion only; holdout stays unseen).
+    # Repeated pre-augmentation so the small real set is actually sampled;
+    # each repeat gets different background/RIR/gain via augment_clips.
+    real = _resolve_real_split(cfg, repo)
+    real_repeat = int(cfg.get("real_repeat", 200))
+    if real["train_true"]:
+        pos_train = pos_train + real["train_true"] * max(0, real_repeat)
+    if real["train_false"]:
+        neg_train = neg_train + real["train_false"] * max(0, real_repeat)
+    print(
+        f"with real: {len(pos_train)} train pos "
+        f"(+{len(real['train_true']) * max(0, real_repeat)} real), "
+        f"{len(neg_train)} train neg "
+        f"(+{len(real['train_false']) * max(0, real_repeat)} real)",
+        flush=True,
+    )
+    import hashlib as _hashlib
+    import json as _json
+
+    split_record = {
+        "rule": "sha256(salt|device|basename) % modulo == 0 -> holdout",
+        **{k: v for k, v in real.items() if not k.startswith("train_")},
+        "real_repeat": real_repeat,
+        "n_synthetic_train_pos": len(pos_train)
+        - len(real["train_true"]) * max(0, real_repeat),
+        "n_synthetic_train_neg": len(neg_train)
+        - len(real["train_false"]) * max(0, real_repeat),
+        "train_true": real["train_true"],
+        "train_false": real["train_false"],
+        "config_sha256": _hashlib.sha256(Path(model_config).read_bytes()).hexdigest(),
+    }
+    with (run_dir / "split_record.json").open("w") as fh:
+        _json.dump(split_record, fh, indent=2)
+    print(f"split record -> {run_dir / 'split_record.json'}", flush=True)
 
     assets = _ensure_assets(cfg, repo, force=force)
     _ensure_oww_resources()

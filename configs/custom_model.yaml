@@ -27,6 +27,14 @@ steps: 100000
 max_negative_weight: 1500
 target_false_positives_per_hour: 0.2
 
+# Real-clip mixing (train_model.py + evaluate_model.py).
+# Holdout rule: holdout if sha256(salt + device + basename) % holdout_modulo == 0
+# (~20% with modulo 5). Hash-stable: old clips never flip as manifest grows.
+classified_dir: "data/classified"
+holdout_salt: "v1"
+holdout_modulo: 5
+real_repeat: 200
+
 # OpenWakeWord-native training inputs (train_model.py).
 # background_paths entries are scanned for wav files; existing dirs are used as-is,
 # missing bundled sets (musan/rirs) are downloaded under data/background/.
