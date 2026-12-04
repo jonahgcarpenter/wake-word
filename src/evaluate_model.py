@@ -183,6 +183,62 @@ def run_evaluate(
     else:
         best = max(table, key=lambda r: r["recall"] - r["false_positive_rate"])
         reason = "best youden index (no zero-FP threshold exists)"
+    # Satellite-deployable operating points. The kiosk satellite's openWakeWord
+    # engine maps its sensitivity select onto raw score cutoffs:
+    # Very sensitive = 0.4, Moderately sensitive = 0.5, Slightly sensitive = 0.6
+    # (Fine-tune slider -10..+10 nudges around the preset). Our sweep thresholds
+    # are the same raw cutoffs, so these entries read straight off the scores.
+    SATELLITE_PRESETS = (
+        ("slightly", 0.6),
+        ("moderately", 0.5),
+        ("very", 0.4),
+    )
+
+    def _at_cutoff(cutoff: float) -> dict:
+        recall = (sum(s >= cutoff for s in true_scores) / n_true) if n_true else 0.0
+        fp = sum(s >= cutoff for s in false_scores)
+        fp_rate = (fp / n_false) if n_false else 0.0
+        fp_per_hr = (fp / hours["false"]) if hours.get("false") else 0.0
+        return {
+            "cutoff": cutoff,
+            "recall": round(recall, 4),
+            "false_positives": fp,
+            "false_positive_rate": round(fp_rate, 4),
+            "false_positives_per_hour": round(fp_per_hr, 2),
+        }
+
+    presets = {name: _at_cutoff(c) for name, c in SATELLITE_PRESETS}
+    # Best preset: highest recall, tie-break fewest false positives.
+    recommended_preset = max(
+        presets, key=lambda n: (presets[n]["recall"], -presets[n]["false_positives"])
+    )
+    # Strictest cutoff in the deployable band [0.30, 0.70] (presets plus
+    # fine-tune travel either side) that keeps the band's best recall.
+    band = [_at_cutoff(round(c / 100, 2)) for c in range(30, 71)]
+    band_best_recall = max(b["recall"] for b in band)
+    band_best = max(
+        (b for b in band if b["recall"] == band_best_recall),
+        key=lambda b: (-b["false_positives"], b["cutoff"]),
+    )
+    nearest = min(
+        SATELLITE_PRESETS, key=lambda pc: (abs(pc[1] - band_best["cutoff"]), -pc[1])
+    )
+    if band_best["cutoff"] < nearest[1]:
+        tune_hint = (
+            f"set {nearest[0]} ({nearest[1]}), nudge fine-tune up (+) "
+            "toward more sensitive"
+        )
+    elif band_best["cutoff"] > nearest[1]:
+        tune_hint = (
+            f"set {nearest[0]} ({nearest[1]}), nudge fine-tune down (-) toward stricter"
+        )
+    else:
+        tune_hint = f"set {nearest[0]} ({nearest[1]}), fine-tune 0"
+    deployable_best = {
+        **band_best,
+        "nearest_preset": nearest[0],
+        "fine_tune_hint": tune_hint,
+    }
     metrics = {
         "model": str(model_path),
         "n_true_clips": n_true,
@@ -198,6 +254,13 @@ def run_evaluate(
         "recommended_reason": reason,
         "recommended_recall": best["recall"],
         "recommended_false_positives_per_hour": best["false_positives_per_hour"],
+        "satellite_presets": presets,
+        "recommended_preset": recommended_preset,
+        "recommended_preset_reason": (
+            "highest recall, tie-break fewest false positives "
+            "(deployable cutoffs 0.4/0.5/0.6 only)"
+        ),
+        "deployable_band_best": deployable_best,
     }
     output_json.parent.mkdir(parents=True, exist_ok=True)
     with output_json.open("w") as fh:
@@ -207,6 +270,19 @@ def run_evaluate(
         f"recall={best['recall']}, "
         f"FP/hr={best['false_positives_per_hour']}",
         flush=True,
+    )
+    print(
+        f"satellite presets: "
+        + ", ".join(
+            f"{n}({presets[n]['cutoff']}): "
+            f"recall={presets[n]['recall']}, FP={presets[n]['false_positives']}"
+            for n, _ in SATELLITE_PRESETS
+        )
+        + f" -> recommended preset: {recommended_preset}",
+        flush=True,
+    )
+    print(
+        f"deployable-band best: cutoff={band_best['cutoff']} ({tune_hint})", flush=True
     )
     print(f"metrics -> {output_json}", flush=True)
     return metrics

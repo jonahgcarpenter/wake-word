@@ -102,12 +102,17 @@ V2+ = synthetic + real classified clips with a frozen verification holdout.
 
 `metrics_*.json`: `recommended_threshold` (best Youden; a zero-FP threshold
 essentially never exists on this adversarial set), `recommended_recall`,
-`recommended_false_positives_per_hour`, plus a per-threshold table. Compare models
-threshold-by-threshold (especially 0.5 and each model's recommended point).
-Caveats: holdout trues are few, so each true clip swings recall ~15-17pp — judge
-primarily on FP reduction at fixed recall. FP/hr is computed over minutes of
-adversarial false audio, so it reads sky-high; compare relatively, and weight raw
-FP counts over the rate.
+`recommended_false_positives_per_hour`, plus a per-threshold table. The evaluator
+also scores the satellite-deployable cutoffs (kiosk openWakeWord engine:
+slightly=0.6, moderately=0.5, very=0.4 — our sweep thresholds are the same raw
+cutoffs): `satellite_presets`, `recommended_preset` (highest recall, tie-break
+fewest FPs), and `deployable_band_best` (strictest 0.30–0.70 cutoff keeping the
+band's best recall, with nearest preset + fine-tune hint). Compare models
+preset-by-preset (especially moderately/0.5) rather than by their unconstrained
+recommended thresholds, which may not be deployable. Caveats: holdout trues are
+few, so each true clip swings recall ~15-17pp — judge primarily on FP reduction
+at fixed recall. FP/hr is computed over minutes of adversarial false audio, so it
+reads sky-high; compare relatively, and weight raw FP counts over the rate.
 
 ## Weekly loop
 
