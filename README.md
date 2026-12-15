@@ -31,18 +31,3 @@ docker exec oww-train python -u main.py evaluate \
 
 Training creates a timestamped run directory under `data/models/` containing the
 exported `.onnx` model, metrics history, feature caches, and the split record.
-
-## Repo layout
-
-- `main.py` — CLI entry point (`fetch`, `label`, `synthesize`, `train`, `evaluate`, `export`).
-- `src/` — pipeline stages; each exposes a `run_*` library function.
-- `configs/` — model/training configuration and Piper voice list.
-- `data/` — local, gitignored audio, background assets, synthetic clips, and trained models.
-- `AGENTS.md` — technical contributor notes and the full training/evaluation runbook.
-
-## Notes
-
-- `synthesize` is rare: the 120k synthetic clip base is cached and reused unless phrases or negative examples change.
-- `export` is a stub; the `.onnx` file is the deployable artifact.
-- Copy `.env.example` to `.env` and add satellite hosts/password before running `fetch`.
-- Never commit `data/`, `.env`, models, manifests, or audio.
