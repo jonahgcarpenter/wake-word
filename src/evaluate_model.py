@@ -136,7 +136,16 @@ def run_evaluate(
         if clip is None:
             print(f"  ! missing, skipping: {row.get('classified_wav')}", flush=True)
             continue
+        side = clip.with_suffix(".json")
+        if side.is_file():
+            try:
+                if json.loads(side.read_text()).get("duplicate_of"):
+                    continue
+            except Exception:  # noqa: BLE001
+                pass
         try:
+            if hasattr(oww, "reset"):
+                oww.reset()
             preds = oww.predict_clip(str(clip))
         except Exception as exc:  # noqa: BLE001
             print(f"  ! failed {clip.name}: {exc}", flush=True)

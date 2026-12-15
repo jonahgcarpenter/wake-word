@@ -265,6 +265,19 @@ def _holdout_bucket(salt: str, device: str, basename: str) -> int:
     return int(h, 16)
 
 
+def _is_duplicate_sidecar(clip: Path) -> bool:
+    """True when fetch_clips marked this clip as duplicate audio of another ID."""
+    import json
+
+    side = clip.with_suffix(".json")
+    if not side.is_file():
+        return False
+    try:
+        return bool(json.loads(side.read_text()).get("duplicate_of"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _resolve_real_split(cfg: dict, repo: Path) -> dict:
     """Partition data/classified/ into train/holdout in-memory.
 
@@ -298,6 +311,7 @@ def _resolve_real_split(cfg: dict, repo: Path) -> dict:
     holdout_true: list[str] = []
     holdout_false: list[str] = []
     missing = 0
+    duplicates = 0
     with manifest.open() as fh:
         rows = [r for r in csv.DictReader(fh) if r.get("human_label")]
     for row in rows:
@@ -317,6 +331,9 @@ def _resolve_real_split(cfg: dict, repo: Path) -> dict:
         if clip is None:
             missing += 1
             continue
+        if _is_duplicate_sidecar(clip):
+            duplicates += 1
+            continue
         bucket = _holdout_bucket(salt, device, Path(raw).name) % modulo
         is_holdout = bucket == 0
         if label == "true":
@@ -326,7 +343,8 @@ def _resolve_real_split(cfg: dict, repo: Path) -> dict:
     print(
         f"real clips: {len(train_true)} train true, {len(train_false)} train false, "
         f"{len(holdout_true)} holdout true, {len(holdout_false)} holdout false "
-        f"(rule sha256({salt}|device|basename) % {modulo} == 0, missing={missing})",
+        f"(rule sha256({salt}|device|basename) % {modulo} == 0, "
+        f"missing={missing}, duplicates={duplicates})",
         flush=True,
     )
     return {
@@ -360,6 +378,84 @@ def _median_total_length(sample_wavs: list[str], n: int = 50) -> int:
     return total
 
 
+# Real satellite clips are 3s windows ending at the trigger; the wake word is
+# at the tail. augment_clips() keeps only [0:total_length] and silently drops
+# the tail, so materialize a tail-cropped copy of each real clip first. Leave
+# room for augment_clips's 0-200ms end jitter so the alignment matches the
+# synthetic positives (phrase ends near the end of the 2s window).
+_AUG_END_JITTER_SAMPLES = 3200  # 0.2s @ 16 kHz
+_TAIL_CROP_NOTE = (
+    "real satellite clips are tail-aligned; cropping keeps the trigger phrase, "
+    "which augment_clips() would otherwise truncate away"
+)
+
+
+def _wav_frames(path: Path) -> int:
+    import wave
+
+    try:
+        with wave.open(str(path), "rb") as w:
+            return int(w.getnframes())
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _materialize_tail_crops(
+    paths: list[str], total_length: int, out_dir: Path
+) -> dict[str, str]:
+    """Write last N samples of each long clip into out_dir; return old->new map.
+
+    Short clips are returned unchanged (augment_clips pads them at the end).
+    The source audio is never modified. Tail length reserves space for
+    augment_clips's end jitter so real positives align like synthetic ones.
+    """
+    import wave
+
+    keep = max(1, total_length - _AUG_END_JITTER_SAMPLES)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    mapping: dict[str, str] = {}
+    cropped = 0
+    for i, raw in enumerate(dict.fromkeys(paths)):
+        src = Path(raw)
+        if _wav_frames(src) <= keep:
+            mapping[raw] = raw
+            continue
+        try:
+            with wave.open(str(src), "rb") as r:
+                channels = r.getnchannels()
+                sampwidth = r.getsampwidth()
+                framerate = r.getframerate()
+                if channels != 1 or sampwidth != 2:
+                    raise RuntimeError(
+                        f"expected 16-bit mono wav, got channels={channels} "
+                        f"sampwidth={sampwidth}: {src}"
+                    )
+                n = r.getnframes()
+                start = max(0, n - keep)
+                r.setpos(start)
+                frames = r.readframes(keep)
+            dst = out_dir / f"{i:04d}__{src.name}"
+            with wave.open(str(dst), "wb") as w:
+                w.setnchannels(channels)
+                w.setsampwidth(sampwidth)
+                w.setframerate(framerate)
+                w.writeframes(frames)
+            mapping[raw] = str(dst)
+            cropped += 1
+        except RuntimeError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            print(f"WARNING: tail-crop failed for {src} ({exc}), using original")
+            mapping[raw] = raw
+    if paths:
+        print(
+            f"real clips tail-cropped to {keep / 16000:.2f}s: "
+            f"{cropped}/{len(mapping)} files ({_TAIL_CROP_NOTE})",
+            flush=True,
+        )
+    return mapping
+
+
 def _ort_has_cuda() -> bool:
     try:
         import onnxruntime as ort
@@ -391,8 +487,18 @@ def _featurize_set(
     from openwakeword.data import augment_clips
     from openwakeword.utils import compute_features_from_generator
 
+    rounds = max(1, int(rounds))
+    n_total = len(wav_paths) * rounds
+    truncated = {p for p in wav_paths if _wav_frames(Path(p)) > total_length}
+    if truncated:
+        print(
+            f"note: {len(truncated)} unique clips in {name} are longer than "
+            f"total_length ({total_length} samples); augment_clips truncates "
+            "them to their start",
+            flush=True,
+        )
     gen = augment_clips(
-        wav_paths * max(1, rounds),
+        wav_paths * rounds,
         total_length=total_length,
         batch_size=batch_size,
         background_clip_paths=background_paths,
@@ -400,13 +506,13 @@ def _featurize_set(
     )
     use_gpu = _ort_has_cuda()
     print(
-        f"featurizing {name}: {len(wav_paths)} clips "
-        f"(device={'gpu' if use_gpu else 'cpu'})",
+        f"featurizing {name}: {len(wav_paths)} clips x {rounds} round(s) = "
+        f"{n_total} feature samples (device={'gpu' if use_gpu else 'cpu'})",
         flush=True,
     )
     compute_features_from_generator(
         gen,
-        n_total=len(wav_paths),
+        n_total=n_total,
         clip_duration=total_length,
         output_file=str(feature_file),
         device="gpu" if use_gpu else "cpu",
@@ -458,16 +564,31 @@ def run_train(
         f"clips: {len(pos_train)} train pos, {len(neg_train)} train neg, "
         f"{len(pos_test)} val pos, {len(neg_test)} val neg"
     )
+    total_length = _median_total_length(pos_test)
 
     # Mix in real classified clips (train portion only; holdout stays unseen).
     # Repeated pre-augmentation so the small real set is actually sampled;
     # each repeat gets different background/RIR/gain via augment_clips.
     real = _resolve_real_split(cfg, repo)
     real_repeat = int(cfg.get("real_repeat", 200))
-    if real["train_true"]:
-        pos_train = pos_train + real["train_true"] * max(0, real_repeat)
-    if real["train_false"]:
-        neg_train = neg_train + real["train_false"] * max(0, real_repeat)
+    if real_repeat > 0 and real["train_true"]:
+        true_map = _materialize_tail_crops(
+            real["train_true"], total_length, run_dir / "real_crops" / "true"
+        )
+        real_pos = [true_map[p] for p in real["train_true"]]
+    else:
+        real_pos = real["train_true"]
+    if real_repeat > 0 and real["train_false"]:
+        false_map = _materialize_tail_crops(
+            real["train_false"], total_length, run_dir / "real_crops" / "false"
+        )
+        real_neg = [false_map[p] for p in real["train_false"]]
+    else:
+        real_neg = real["train_false"]
+    if real_pos:
+        pos_train = pos_train + real_pos * max(0, real_repeat)
+    if real_neg:
+        neg_train = neg_train + real_neg * max(0, real_repeat)
     print(
         f"with real: {len(pos_train)} train pos "
         f"(+{len(real['train_true']) * max(0, real_repeat)} real), "
@@ -482,6 +603,8 @@ def run_train(
         "rule": "sha256(salt|device|basename) % modulo == 0 -> holdout",
         **{k: v for k, v in real.items() if not k.startswith("train_")},
         "real_repeat": real_repeat,
+        "real_clip_alignment": "tail-cropped to keep trigger phrase at clip end",
+        "real_tail_crop_samples": max(1, total_length - _AUG_END_JITTER_SAMPLES),
         "n_synthetic_train_pos": len(pos_train)
         - len(real["train_true"]) * max(0, real_repeat),
         "n_synthetic_train_neg": len(neg_train)
@@ -496,7 +619,6 @@ def run_train(
 
     assets = _ensure_assets(cfg, repo, force=force)
     _ensure_oww_resources()
-    total_length = _median_total_length(pos_test)
     rounds = int(cfg.get("augmentation_rounds", 1))
     aug_batch = int(cfg.get("augmentation_batch_size", 16))
     feat = {
